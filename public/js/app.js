@@ -239,7 +239,7 @@ const pages = {
   login: {
     title: 'Вход',
     html: () => `<section class="auth wrap">
-      <div class="auth-side"><h1>Займи место в сети</h1><p>Аккаунт хранит очки, рекорды и чек-лист. Почта и телефон не нужны.</p><p>Это учебный сайт: аккаунты могут удаляться. Придумай отдельный пароль, который нигде не используешь.</p></div>
+      <div class="auth-side"><h1>Займи место в сети</h1><p>Аккаунт хранит очки, рекорды и чек-лист. Почта и телефон не нужны.</p><p>Это учебный сайт. Придумай отдельный пароль, который нигде не используешь.</p></div>
       <div class="auth-box">
         <div class="tabs" role="group" aria-label="Вход или регистрация"><button data-mode="login">Вход</button><button data-mode="register">Регистрация</button></div>
         <form id="auth" novalidate>

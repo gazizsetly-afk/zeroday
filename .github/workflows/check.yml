@@ -17,3 +17,31 @@ jobs:
         run: |
           docker stop -t 8 zeroday
           test "$(docker inspect -f '{{.State.ExitCode}}' zeroday)" = 0
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t zeroday .
+      - name: Запуск с PostgreSQL
+        run: |
+          docker network create net
+          docker run -d --name pg --network net -e POSTGRES_PASSWORD=test postgres:17
+          timeout 40 bash -c 'until docker exec pg psql -h 127.0.0.1 -U postgres -c "select 1"; do sleep 1; done'
+          docker run -d --name one --network net -p 8080:10000 -e DATABASE_URL=postgresql://postgres:test@pg/postgres zeroday
+      - run: bash tests/smoke.sh http://127.0.0.1:8080
+      - name: Аккаунт и очки переживают новый сервер и обрыв связи с базой
+        run: |
+          U=http://127.0.0.1:8080; D='username=Keeper&password=keep-me-123'
+          curl -sf -c jar -d "$D" $U/api/register
+          curl -sf -b jar -d 'game=pin&score=85' $U/api/score
+          docker rm -f one
+          docker run -d --name two --network net -p 8080:10000 -e DATABASE_URL=postgresql://postgres:test@pg/postgres zeroday
+          sleep 2
+          curl -sf -d "$D" $U/api/login | tee /dev/stderr | grep '"pin":85'
+          curl -sf -b jar $U/api/me | grep '"name":"Keeper"'
+          docker restart pg
+          timeout 30 bash -c 'until docker exec pg psql -h 127.0.0.1 -U postgres -c "select 1"; do sleep 1; done'
+          curl -sf $U/api/leaderboard | tee /dev/stderr | grep Keeper
+      - run: docker logs two || docker logs one
+        if: always()

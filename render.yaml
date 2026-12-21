@@ -4,3 +4,6 @@ services:
     runtime: docker
     plan: free
     healthCheckPath: /
+    envVars:
+      - key: DATABASE_URL  # адрес базы Neon, вводится вручную в панели Render
+        sync: false

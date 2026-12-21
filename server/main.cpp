@@ -18,6 +18,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <vector>
 
 #include "crypto.hpp"
@@ -99,16 +100,17 @@ private:
 class App {
 public:
     App(const fs::path& root, Database& db) : public_(root / "public"), db_(db) {
-        db_.exec(
-            "PRAGMA foreign_keys = ON;"
-            "CREATE TABLE IF NOT EXISTS users("
-            "  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,"
-            "  salt TEXT NOT NULL, hash TEXT NOT NULL, checks INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS sessions("
-            "  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS scores("
-            "  user_id INTEGER NOT NULL REFERENCES users(id), game TEXT NOT NULL,"
-            "  best INTEGER NOT NULL, plays INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(user_id, game));");
+        // Номер пользователя каждая база назначает по-своему, остальное одинаково.
+        const std::string id = db_.isPostgres() ? "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY" : "INTEGER PRIMARY KEY";
+        if (!db_.isPostgres()) db_.exec("PRAGMA foreign_keys = ON");
+        db_.exec(("CREATE TABLE IF NOT EXISTS users(id " + id + ", username TEXT NOT NULL,"
+                  "  salt TEXT NOT NULL, hash TEXT NOT NULL, checks INTEGER NOT NULL DEFAULT 0, created BIGINT NOT NULL)").c_str());
+        db_.exec("CREATE UNIQUE INDEX IF NOT EXISTS users_name ON users(lower(username))");
+        db_.exec("CREATE TABLE IF NOT EXISTS sessions("
+                 "  token_hash TEXT PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), expires BIGINT NOT NULL)");
+        db_.exec("CREATE TABLE IF NOT EXISTS scores("
+                 "  user_id BIGINT NOT NULL REFERENCES users(id), game TEXT NOT NULL,"
+                 "  best INTEGER NOT NULL, plays INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(user_id, game))");
     }
 
     Response handle(const Request& req) {
@@ -174,11 +176,13 @@ private:
         int64_t id;
         {
             std::lock_guard<std::mutex> lock(db_.mutex);
-            Query exists(db_, "SELECT 1 FROM users WHERE username = ?");
+            Query exists(db_, "SELECT 1 FROM users WHERE lower(username) = lower(?)");
             if (exists.bind(name).step()) return error(409, "Это имя уже занято");
             Query insert(db_, "INSERT INTO users(username, salt, hash, created) VALUES(?, ?, ?, ?)");
             insert.bind(name).bind(salt).bind(hash).bind(static_cast<int64_t>(time(nullptr))).step();
-            id = db_.lastInsertId();
+            Query created(db_, "SELECT id FROM users WHERE lower(username) = lower(?)");
+            if (!created.bind(name).step()) throw std::runtime_error("Аккаунт не создан");
+            id = created.integer(0);
         }
         return openSession(req, id, 201);
     }
@@ -205,7 +209,7 @@ private:
         std::string salt = "0000", hash;
         {
             std::lock_guard<std::mutex> lock(db_.mutex);
-            Query q(db_, "SELECT id, salt, hash FROM users WHERE username = ?");
+            Query q(db_, "SELECT id, salt, hash FROM users WHERE lower(username) = lower(?)");
             if (q.bind(name).step()) {
                 id = q.integer(0);
                 salt = q.text(1);
@@ -300,7 +304,8 @@ private:
         if (!id) return error(401, "Войди, чтобы сохранить очки");
         Query(db_,
               "INSERT INTO scores(user_id, game, best) VALUES(?, ?, ?) "
-              "ON CONFLICT(user_id, game) DO UPDATE SET best = max(best, excluded.best), plays = plays + 1")
+              "ON CONFLICT(user_id, game) DO UPDATE SET "
+              "best = CASE WHEN excluded.best > scores.best THEN excluded.best ELSE scores.best END, plays = scores.plays + 1")
             .bind(id).bind(game).bind(static_cast<int64_t>(score)).step();
         return json(200, userJson(id));
     }
@@ -319,7 +324,7 @@ private:
         std::lock_guard<std::mutex> lock(db_.mutex);
         Query q(db_,
                 "SELECT u.username, SUM(s.best) AS points, COUNT(*) FROM users u JOIN scores s ON s.user_id = u.id "
-                "GROUP BY u.id HAVING points > 0 ORDER BY points DESC, u.created LIMIT 20");
+                "GROUP BY u.id HAVING SUM(s.best) > 0 ORDER BY points DESC, u.created LIMIT 20");
         std::string rows;
         while (q.step()) {
             if (!rows.empty()) rows += ",";
@@ -393,7 +398,10 @@ int main(int argc, char** argv) {
     try {
         const fs::path root = programFolder();
         fs::create_directories(root / "data");
-        Database db((root / "data" / "zeroday.db").u8string());
+        // На хостинге адрес постоянной базы лежит в секретной переменной DATABASE_URL.
+        const char* url = std::getenv("DATABASE_URL");
+        Database db(url && *url ? std::string(url) : (root / "data" / "zeroday.db").u8string());
+        std::cout << "База: " << (db.isPostgres() ? "PostgreSQL" : "SQLite") << std::endl;
         App app(root, db);
         runServer(port, publicAccess, [&app](const Request& r) { return app.handle(r); }, [&] {
             std::cout << "ZeroDay работает: http://localhost:" << port << std::endl;

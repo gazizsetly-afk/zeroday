@@ -6,6 +6,11 @@
 #include <dlfcn.h>
 #endif
 
+#ifdef USE_POSTGRES
+#include <libpq-fe.h>
+#endif
+
+#include <cstdlib>
 #include <stdexcept>
 
 namespace {
@@ -18,7 +23,6 @@ struct Api {
     int (*close)(sqlite3*);
     int (*exec)(sqlite3*, const char*, void*, void*, char**);
     const char* (*errmsg)(sqlite3*);
-    int64_t (*lastId)(sqlite3*);
     int (*prepare)(sqlite3*, const char*, int, sqlite3_stmt**, const char**);
     int (*finalize)(sqlite3_stmt*);
     int (*bindText)(sqlite3_stmt*, int, const char*, int, void (*)(void*));
@@ -38,7 +42,6 @@ struct Api {
         load(lib, close, "sqlite3_close");
         load(lib, exec, "sqlite3_exec");
         load(lib, errmsg, "sqlite3_errmsg");
-        load(lib, lastId, "sqlite3_last_insert_rowid");
         load(lib, prepare, "sqlite3_prepare_v2");
         load(lib, finalize, "sqlite3_finalize");
         load(lib, bindText, "sqlite3_bind_text");
@@ -69,41 +72,112 @@ Api& api() {
     throw std::runtime_error(std::string("SQLite: ") + api().errmsg(db));
 }
 
+bool isPostgresAddress(const std::string& s) { return s.rfind("postgres://", 0) == 0 || s.rfind("postgresql://", 0) == 0; }
+
 }  // namespace
 
-Database::Database(const std::string& path) {
-    if (api().open(path.c_str(), &db_) != kOk) fail(db_);
+Database::Database(const std::string& address) {
+    if (isPostgresAddress(address)) {
+#ifdef USE_POSTGRES
+        pg_ = PQconnectdb(address.c_str());
+        if (PQstatus(pg_) != CONNECTION_OK) throw std::runtime_error(std::string("PostgreSQL: ") + PQerrorMessage(pg_));
+        return;
+#else
+        throw std::runtime_error("Эта сборка не поддерживает PostgreSQL");
+#endif
+    }
+    if (api().open(address.c_str(), &db_) != kOk) fail(db_);
 }
-Database::~Database() { api().close(db_); }
+
+Database::~Database() {
+#ifdef USE_POSTGRES
+    if (pg_) PQfinish(pg_);
+#endif
+    if (db_) api().close(db_);
+}
 
 void Database::exec(const char* sql) {
+#ifdef USE_POSTGRES
+    if (pg_) {
+        PGresult* r = PQexec(pg_, sql);
+        const bool ok = PQresultStatus(r) == PGRES_COMMAND_OK;
+        PQclear(r);
+        if (!ok) throw std::runtime_error(std::string("PostgreSQL: ") + PQerrorMessage(pg_));
+        return;
+    }
+#endif
     if (api().exec(db_, sql, nullptr, nullptr, nullptr) != kOk) fail(db_);
 }
-int64_t Database::lastInsertId() { return api().lastId(db_); }
 
 Query::Query(Database& db, const char* sql) : db_(db) {
+    if (db.pg_) {
+        // В PostgreSQL место для значения пишется как $1, $2, а не ?
+        int n = 0;
+        for (const char* p = sql; *p; ++p) sql_ += *p == '?' ? "$" + std::to_string(++n) : std::string(1, *p);
+        return;
+    }
     if (api().prepare(db.db_, sql, -1, &stmt_, nullptr) != kOk) fail(db.db_);
 }
-Query::~Query() { api().finalize(stmt_); }
+Query::~Query() {
+#ifdef USE_POSTGRES
+    if (result_) PQclear(result_);
+#endif
+    if (stmt_) api().finalize(stmt_);
+}
+
+void Query::send() {
+#ifdef USE_POSTGRES
+    std::vector<const char*> params;
+    for (const std::string& v : values_) params.push_back(v.c_str());
+    // Облачная база засыпает и закрывает соединение: тогда подключаемся снова и повторяем один раз.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (PQstatus(db_.pg_) != CONNECTION_OK) PQreset(db_.pg_);
+        result_ = PQexecParams(db_.pg_, sql_.c_str(), static_cast<int>(params.size()), nullptr, params.data(), nullptr, nullptr, 0);
+        const ExecStatusType status = PQresultStatus(result_);
+        if (status == PGRES_TUPLES_OK || status == PGRES_COMMAND_OK) return;
+        const std::string message = PQerrorMessage(db_.pg_);
+        PQclear(result_);
+        result_ = nullptr;
+        if (PQstatus(db_.pg_) == CONNECTION_OK || attempt == 1) throw std::runtime_error("PostgreSQL: " + message);
+    }
+#endif
+}
 
 Query& Query::bind(const std::string& v) {
+    if (db_.pg_) {
+        values_.push_back(v);
+        return *this;
+    }
     // -1 (SQLITE_TRANSIENT): SQLite делает собственную копию строки.
     auto transient = reinterpret_cast<void (*)(void*)>(static_cast<intptr_t>(-1));
     if (api().bindText(stmt_, next_++, v.data(), static_cast<int>(v.size()), transient) != kOk) fail(db_.db_);
     return *this;
 }
 Query& Query::bind(int64_t v) {
+    if (db_.pg_) return bind(std::to_string(v));
     if (api().bindInt(stmt_, next_++, v) != kOk) fail(db_.db_);
     return *this;
 }
 bool Query::step() {
+#ifdef USE_POSTGRES
+    if (db_.pg_) {
+        if (!result_) send();
+        return ++row_ < PQntuples(result_);
+    }
+#endif
     int rc = api().step(stmt_);
     if (rc == kRow) return true;
     if (rc == kDone) return false;
     fail(db_.db_);
 }
 std::string Query::text(int c) {
+#ifdef USE_POSTGRES
+    if (db_.pg_) return PQgetvalue(result_, row_, c);
+#endif
     auto p = api().colText(stmt_, c);
     return p ? reinterpret_cast<const char*>(p) : "";
 }
-int64_t Query::integer(int c) { return api().colInt(stmt_, c); }
+int64_t Query::integer(int c) {
+    if (db_.pg_) return std::strtoll(text(c).c_str(), nullptr, 10);
+    return api().colInt(stmt_, c);
+}
