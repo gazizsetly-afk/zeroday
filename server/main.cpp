@@ -1,0 +1,330 @@
+// ZeroDay: сервер сайта. Отдаёт страницы из папки public и отвечает на запросы /api/...
+#include <winsock2.h>
+#include <windows.h>
+#include <shellapi.h>
+
+#include <cctype>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <vector>
+
+#include "crypto.hpp"
+#include "db.hpp"
+#include "http.hpp"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr int64_t kSessionSeconds = 7 * 24 * 3600;
+constexpr int kMaxFailures = 5;
+constexpr int64_t kLockSeconds = 60;
+constexpr int kChecklistItems = 8;
+
+// ---------- Вспомогательное ----------
+
+std::string jsonString(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            out += ' ';
+        } else {
+            out += c;
+        }
+    }
+    return out + "\"";
+}
+
+Response json(int status, const std::string& body) {
+    Response r;
+    r.status = status;
+    r.body = body;
+    return r;
+}
+
+Response error(int status, const std::string& message) {
+    return json(status, "{\"error\":" + jsonString(message) + "}");
+}
+
+// Целое число от 0 до max, иначе -1.
+int parseNumber(const std::string& s, int max) {
+    if (s.empty() || s.size() > 6 || s.find_first_not_of("0123456789") != std::string::npos) return -1;
+    int n = std::stoi(s);
+    return n > max ? -1 : n;
+}
+
+// ---------- Сайт ----------
+
+class App {
+public:
+    App(const fs::path& root, Database& db) : public_(root / "public"), db_(db) {
+        db_.exec(
+            "PRAGMA foreign_keys = ON;"
+            "CREATE TABLE IF NOT EXISTS users("
+            "  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+            "  salt TEXT NOT NULL, hash TEXT NOT NULL, checks INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS sessions("
+            "  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS scores("
+            "  user_id INTEGER NOT NULL REFERENCES users(id), game TEXT NOT NULL,"
+            "  best INTEGER NOT NULL, plays INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(user_id, game));");
+    }
+
+    Response handle(const Request& req) {
+        if (req.path.compare(0, 5, "/api/") != 0) return staticFile(req);
+
+        const std::string route = req.method + " " + req.path;
+        if (route == "POST /api/register") return registerUser(req);
+        if (route == "POST /api/login") return login(req);
+        if (route == "POST /api/logout") return logout(req);
+        if (route == "GET /api/me") return me(req);
+        if (route == "POST /api/score") return saveScore(req);
+        if (route == "POST /api/checks") return saveChecks(req);
+        if (route == "GET /api/leaderboard") return leaderboard();
+        return error(404, "Такого адреса нет");
+    }
+
+private:
+    struct Failures {
+        int count = 0;
+        int64_t lockedUntil = 0;
+    };
+
+    fs::path public_;
+    Database& db_;
+    std::mutex failuresMutex_;
+    std::map<std::string, Failures> failures_;
+
+    // ----- Регистрация и вход -----
+
+    static bool validName(const std::string& n) {
+        if (n.size() < 3 || n.size() > 20) return false;
+        for (unsigned char c : n)
+            if (c > 127 || !(std::isalnum(c) || c == '_')) return false;
+        return true;
+    }
+
+    Response registerUser(const Request& req) {
+        const std::string name = req.field("username"), password = req.field("password");
+        if (!validName(name)) return error(400, "Имя: от 3 до 20 символов, латинские буквы, цифры и _");
+        if (password.size() < 8 || password.size() > 128) return error(400, "Пароль: от 8 до 128 символов");
+
+        const std::string salt = randomHex(16), hash = hashPassword(password, salt);
+        int64_t id;
+        {
+            std::lock_guard<std::mutex> lock(db_.mutex);
+            Query exists(db_, "SELECT 1 FROM users WHERE username = ?");
+            if (exists.bind(name).step()) return error(409, "Это имя уже занято");
+            Query insert(db_, "INSERT INTO users(username, salt, hash, created) VALUES(?, ?, ?, ?)");
+            insert.bind(name).bind(salt).bind(hash).bind(static_cast<int64_t>(time(nullptr))).step();
+            id = db_.lastInsertId();
+        }
+        return openSession(id, 201);
+    }
+
+    Response login(const Request& req) {
+        const std::string name = req.field("username"), password = req.field("password");
+        if (!validName(name) || password.empty() || password.size() > 128)
+            return error(401, "Неверное имя или пароль");
+        std::string key = name;
+        for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+        const int64_t now = time(nullptr);
+        {
+            // Попытка засчитывается до проверки пароля, чтобы параллельные запросы не обошли лимит.
+            std::lock_guard<std::mutex> lock(failuresMutex_);
+            if (failures_.size() > 10000) failures_.clear();
+            Failures& f = failures_[key];
+            if (f.lockedUntil > now)
+                return error(429, "Слишком много попыток. Подожди " + std::to_string(f.lockedUntil - now) + " сек.");
+            if (++f.count >= kMaxFailures) f = {0, now + kLockSeconds};
+        }
+
+        int64_t id = 0;
+        std::string salt = "0000", hash;
+        {
+            std::lock_guard<std::mutex> lock(db_.mutex);
+            Query q(db_, "SELECT id, salt, hash FROM users WHERE username = ?");
+            if (q.bind(name).step()) {
+                id = q.integer(0);
+                salt = q.text(1);
+                hash = q.text(2);
+            }
+        }
+        // Хеш считается и для несуществующего имени: по времени ответа нельзя узнать, есть ли аккаунт.
+        const std::string attempt = hashPassword(password, salt);
+        if (id == 0 || !constantTimeEqual(attempt, hash)) return error(401, "Неверное имя или пароль");
+
+        {
+            std::lock_guard<std::mutex> lock(failuresMutex_);
+            failures_.erase(key);
+        }
+        return openSession(id, 200);
+    }
+
+    Response openSession(int64_t userId, int status) {
+        const std::string token = randomHex(32);
+        const int64_t now = time(nullptr);
+        std::lock_guard<std::mutex> lock(db_.mutex);
+        Query(db_, "DELETE FROM sessions WHERE expires < ?").bind(now).step();
+        // В базе лежит только хеш токена: украденная база не даёт войти в чужой аккаунт.
+        Query(db_, "INSERT INTO sessions VALUES(?, ?, ?)")
+            .bind(sha256Hex(token)).bind(userId).bind(now + kSessionSeconds).step();
+        Response r = json(status, userJson(userId));
+        r.setCookie = "zd_session=" + token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" +
+                      std::to_string(kSessionSeconds);
+        return r;
+    }
+
+    Response logout(const Request& req) {
+        std::lock_guard<std::mutex> lock(db_.mutex);
+        Query(db_, "DELETE FROM sessions WHERE token_hash = ?").bind(sha256Hex(req.cookie("zd_session"))).step();
+        Response r = json(200, "{\"user\":null}");
+        r.setCookie = "zd_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
+        return r;
+    }
+
+    // ----- Данные пользователя (мьютекс базы уже захвачен) -----
+
+    int64_t currentUser(const Request& req) {
+        const std::string token = req.cookie("zd_session");
+        if (token.empty()) return 0;
+        Query q(db_, "SELECT user_id FROM sessions WHERE token_hash = ? AND expires > ?");
+        q.bind(sha256Hex(token)).bind(static_cast<int64_t>(time(nullptr)));
+        return q.step() ? q.integer(0) : 0;
+    }
+
+    std::string userJson(int64_t id) {
+        Query u(db_, "SELECT username, checks, created FROM users WHERE id = ?");
+        if (!u.bind(id).step()) return "{\"user\":null}";
+        std::string scores;
+        int64_t points = 0, plays = 0;
+        Query s(db_, "SELECT game, best, plays FROM scores WHERE user_id = ?");
+        s.bind(id);
+        while (s.step()) {
+            if (!scores.empty()) scores += ",";
+            scores += jsonString(s.text(0)) + ":" + std::to_string(s.integer(1));
+            points += s.integer(1);
+            plays += s.integer(2);
+        }
+        return "{\"user\":{\"name\":" + jsonString(u.text(0)) + ",\"checks\":" + std::to_string(u.integer(1)) +
+               ",\"created\":" + std::to_string(u.integer(2)) + ",\"points\":" + std::to_string(points) +
+               ",\"plays\":" + std::to_string(plays) + ",\"scores\":{" + scores + "}}}";
+    }
+
+    Response me(const Request& req) {
+        std::lock_guard<std::mutex> lock(db_.mutex);
+        const int64_t id = currentUser(req);
+        return json(200, id ? userJson(id) : "{\"user\":null}");
+    }
+
+    Response saveScore(const Request& req) {
+        const std::string game = req.field("game");
+        const int score = parseNumber(req.field("score"), 100);
+        if ((game != "phish" && game != "pin" && game != "deepfake" && game != "firewall") || score < 0)
+            return error(400, "Некорректный результат");
+        std::lock_guard<std::mutex> lock(db_.mutex);
+        const int64_t id = currentUser(req);
+        if (!id) return error(401, "Войди, чтобы сохранить очки");
+        Query(db_,
+              "INSERT INTO scores(user_id, game, best) VALUES(?, ?, ?) "
+              "ON CONFLICT(user_id, game) DO UPDATE SET best = max(best, excluded.best), plays = plays + 1")
+            .bind(id).bind(game).bind(static_cast<int64_t>(score)).step();
+        return json(200, userJson(id));
+    }
+
+    Response saveChecks(const Request& req) {
+        const int checks = parseNumber(req.field("checks"), (1 << kChecklistItems) - 1);
+        if (checks < 0) return error(400, "Некорректный чек-лист");
+        std::lock_guard<std::mutex> lock(db_.mutex);
+        const int64_t id = currentUser(req);
+        if (!id) return error(401, "Войди, чтобы сохранить чек-лист");
+        Query(db_, "UPDATE users SET checks = ? WHERE id = ?").bind(static_cast<int64_t>(checks)).bind(id).step();
+        return json(200, userJson(id));
+    }
+
+    Response leaderboard() {
+        std::lock_guard<std::mutex> lock(db_.mutex);
+        Query q(db_,
+                "SELECT u.username, SUM(s.best) AS points, COUNT(*) FROM users u JOIN scores s ON s.user_id = u.id "
+                "GROUP BY u.id HAVING points > 0 ORDER BY points DESC, u.created LIMIT 20");
+        std::string rows;
+        while (q.step()) {
+            if (!rows.empty()) rows += ",";
+            rows += "{\"name\":" + jsonString(q.text(0)) + ",\"points\":" + std::to_string(q.integer(1)) +
+                    ",\"games\":" + std::to_string(q.integer(2)) + "}";
+        }
+        return json(200, "{\"players\":[" + rows + "]}");
+    }
+
+    // ----- Файлы сайта -----
+
+    Response staticFile(const Request& req) {
+        if (req.method != "GET" && req.method != "HEAD") return error(405, "Метод не поддерживается");
+        const std::string path = req.path == "/" ? "/index.html" : req.path;
+        // Только простые имена: так нельзя выйти из папки public.
+        for (unsigned char c : path)
+            if (c > 127 || !(std::isalnum(c) || c == '/' || c == '.' || c == '-' || c == '_'))
+                return error(404, "Не найдено");
+        if (path[0] != '/' || path.find("..") != std::string::npos || path.find("//") != std::string::npos)
+            return error(404, "Не найдено");
+
+        static const std::map<std::string, std::string> types = {
+            {".html", "text/html; charset=utf-8"}, {".css", "text/css; charset=utf-8"},
+            {".js", "text/javascript; charset=utf-8"}, {".svg", "image/svg+xml"}};
+        const fs::path file = public_ / path.substr(1);
+        auto type = types.find(file.extension().string());
+        if (type == types.end()) return error(404, "Не найдено");
+        std::ifstream in(file, std::ios::binary);
+        if (!in) return error(404, "Не найдено");
+
+        Response r;
+        r.type = type->second;
+        r.body.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        return r;
+    }
+};
+
+fs::path programFolder() {
+    std::vector<wchar_t> buf(32768);
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    return fs::path(std::wstring(buf.data(), n)).parent_path();
+}
+
+}  // namespace
+
+// Запуск: zeroday.exe [порт] [--no-open]
+int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    int port = 8080;
+    bool openBrowser = true;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--no-open") openBrowser = false;
+        else if (parseNumber(arg, 65535) > 0) port = parseNumber(arg, 65535);
+    }
+
+    try {
+        const fs::path root = programFolder();
+        fs::create_directories(root / "data");
+        Database db((root / "data" / "zeroday.db").u8string());
+        App app(root, db);
+        runServer(port, [&app](const Request& r) { return app.handle(r); }, [&] {
+            const std::wstring url = L"http://localhost:" + std::to_wstring(port);
+            std::cout << "ZeroDay работает: http://localhost:" << port << "\n"
+                      << "Чтобы закрыть сайт, закрой это окно или запусти stop.bat" << std::endl;
+            if (openBrowser) ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        });
+    } catch (const std::exception& e) {
+        std::cerr << "Не удалось запустить сайт: " << e.what() << std::endl;
+        return 1;
+    }
+}
