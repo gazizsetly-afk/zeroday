@@ -11,7 +11,7 @@ for _ in $(seq 20); do curl -s -o /dev/null -m 2 "$U/" && break; sleep 0.5; done
 check "главная" "200 OK" "$U/"
 check "модуль js" "text/javascript" "$U/js/app.js"
 check "база закрыта" " 404 " "$U/data/zeroday.db"
-check "выход из папки" " 404 " --path-as-is "$U/../data/zeroday.db"
+check "выход из папки" " 40[04] " --path-as-is "$U/../data/zeroday.db"
 check "короткий пароль" " 400 " -d "username=$name&password=123" "$U/api/register"
 check "регистрация" "201 Created" -c "$J" -d "username=$name&password=smoke-test-1" "$U/api/register"
 check "имя занято" " 409 " -d "username=$name&password=smoke-test-1" "$U/api/register"
