@@ -1,4 +1,4 @@
-// Небольшая обёртка над SQLite. Используется winsqlite3.dll, которая уже есть в Windows 10/11.
+// Небольшая обёртка над SQLite. В Windows используется встроенная winsqlite3.dll, в Linux libsqlite3.
 #pragma once
 #include <cstdint>
 #include <mutex>

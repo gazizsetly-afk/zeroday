@@ -1,0 +1,19 @@
+name: Проверка
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t zeroday .
+      - run: docker run -d --name zeroday -p 8080:10000 zeroday
+      - run: bash tests/smoke.sh http://127.0.0.1:8080
+      - run: docker logs zeroday
+        if: always()
+      - name: Сервер останавливается по SIGTERM
+        run: |
+          docker stop -t 8 zeroday
+          test "$(docker inspect -f '{{.State.ExitCode}}' zeroday)" = 0

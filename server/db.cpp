@@ -1,6 +1,10 @@
 #include "db.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <stdexcept>
 
@@ -24,8 +28,12 @@ struct Api {
     int64_t (*colInt)(sqlite3_stmt*, int);
 
     Api() {
-        HMODULE lib = LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!lib) throw std::runtime_error("Не найдена winsqlite3.dll (нужна Windows 10 или новее)");
+#ifdef _WIN32
+        void* lib = LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+#else
+        void* lib = dlopen("libsqlite3.so.0", RTLD_NOW);
+#endif
+        if (!lib) throw std::runtime_error("Не найдена библиотека SQLite");
         load(lib, open, "sqlite3_open");
         load(lib, close, "sqlite3_close");
         load(lib, exec, "sqlite3_exec");
@@ -41,8 +49,13 @@ struct Api {
     }
 
     template <class F>
-    static void load(HMODULE lib, F& target, const char* name) {
-        target = reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(lib, name)));
+    static void load(void* lib, F& target, const char* name) {
+#ifdef _WIN32
+        void* address = reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
+#else
+        void* address = dlsym(lib, name);
+#endif
+        target = reinterpret_cast<F>(address);
         if (!target) throw std::runtime_error(std::string("В SQLite нет функции ") + name);
     }
 };

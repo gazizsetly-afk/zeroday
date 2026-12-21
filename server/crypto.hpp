@@ -1,4 +1,4 @@
-// Криптография через системную библиотеку Windows (bcrypt.dll).
+// Криптография через системные библиотеки: bcrypt.dll в Windows, OpenSSL в Linux.
 #pragma once
 #include <string>
 

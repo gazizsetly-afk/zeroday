@@ -1,9 +1,16 @@
 // ZeroDay: сервер сайта. Отдаёт страницы из папки public и отвечает на запросы /api/...
+#ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
+#else
+#include <csignal>
+#include <unistd.h>
+#endif
 
+#include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +32,8 @@ constexpr int64_t kSessionSeconds = 7 * 24 * 3600;
 constexpr int kMaxFailures = 5;
 constexpr int64_t kLockSeconds = 60;
 constexpr int kChecklistItems = 8;
+constexpr int kMaxHashQueue = 6;             // сколько паролей может одновременно ждать проверки
+constexpr int kMaxRegistrationsPerMinute = 20;
 
 // ---------- Вспомогательное ----------
 
@@ -60,6 +69,30 @@ int parseNumber(const std::string& s, int max) {
     int n = std::stoi(s);
     return n > max ? -1 : n;
 }
+
+// Хеш пароля нарочно медленный. Очередь не даёт завалить сервер тысячами попыток сразу.
+class HashSlot {
+public:
+    HashSlot() : ok_(++waiting() <= kMaxHashQueue) {
+        if (ok_) lock_ = std::unique_lock<std::mutex>(mutex());
+    }
+    ~HashSlot() { --waiting(); }
+    HashSlot(const HashSlot&) = delete;
+    HashSlot& operator=(const HashSlot&) = delete;
+    bool ok() const { return ok_; }
+
+private:
+    static std::atomic<int>& waiting() {
+        static std::atomic<int> n{0};
+        return n;
+    }
+    static std::mutex& mutex() {
+        static std::mutex m;
+        return m;
+    }
+    bool ok_;
+    std::unique_lock<std::mutex> lock_;
+};
 
 // ---------- Сайт ----------
 
@@ -102,6 +135,9 @@ private:
     Database& db_;
     std::mutex failuresMutex_;
     std::map<std::string, Failures> failures_;
+    std::mutex registerMutex_;
+    int64_t registerMinute_ = 0;
+    int registerCount_ = 0;
 
     // ----- Регистрация и вход -----
 
@@ -117,7 +153,24 @@ private:
         if (!validName(name)) return error(400, "Имя: от 3 до 20 символов, латинские буквы, цифры и _");
         if (password.size() < 8 || password.size() > 128) return error(400, "Пароль: от 8 до 128 символов");
 
-        const std::string salt = randomHex(16), hash = hashPassword(password, salt);
+        {
+            std::lock_guard<std::mutex> lock(registerMutex_);
+            const int64_t minute = time(nullptr) / 60;
+            if (minute != registerMinute_) {
+                registerMinute_ = minute;
+                registerCount_ = 0;
+            }
+            if (++registerCount_ > kMaxRegistrationsPerMinute)
+                return error(429, "Слишком много регистраций. Попробуй через минуту");
+        }
+
+        const std::string salt = randomHex(16);
+        std::string hash;
+        {
+            HashSlot slot;
+            if (!slot.ok()) return error(429, "Сервер занят. Попробуй через несколько секунд");
+            hash = hashPassword(password, salt);
+        }
         int64_t id;
         {
             std::lock_guard<std::mutex> lock(db_.mutex);
@@ -127,7 +180,7 @@ private:
             insert.bind(name).bind(salt).bind(hash).bind(static_cast<int64_t>(time(nullptr))).step();
             id = db_.lastInsertId();
         }
-        return openSession(id, 201);
+        return openSession(req, id, 201);
     }
 
     Response login(const Request& req) {
@@ -160,17 +213,28 @@ private:
             }
         }
         // Хеш считается и для несуществующего имени: по времени ответа нельзя узнать, есть ли аккаунт.
-        const std::string attempt = hashPassword(password, salt);
+        std::string attempt;
+        {
+            HashSlot slot;
+            if (!slot.ok()) return error(429, "Сервер занят. Попробуй через несколько секунд");
+            attempt = hashPassword(password, salt);
+        }
         if (id == 0 || !constantTimeEqual(attempt, hash)) return error(401, "Неверное имя или пароль");
 
         {
             std::lock_guard<std::mutex> lock(failuresMutex_);
             failures_.erase(key);
         }
-        return openSession(id, 200);
+        return openSession(req, id, 200);
     }
 
-    Response openSession(int64_t userId, int status) {
+    // На хостинге сайт открыт по HTTPS: тогда cookie нельзя отправлять по обычному HTTP.
+    static std::string secureFlag(const Request& req) {
+        auto it = req.headers.find("x-forwarded-proto");
+        return it != req.headers.end() && it->second.compare(0, 5, "https") == 0 ? "; Secure" : "";
+    }
+
+    Response openSession(const Request& req, int64_t userId, int status) {
         const std::string token = randomHex(32);
         const int64_t now = time(nullptr);
         std::lock_guard<std::mutex> lock(db_.mutex);
@@ -180,7 +244,7 @@ private:
             .bind(sha256Hex(token)).bind(userId).bind(now + kSessionSeconds).step();
         Response r = json(status, userJson(userId));
         r.setCookie = "zd_session=" + token + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" +
-                      std::to_string(kSessionSeconds);
+                      std::to_string(kSessionSeconds) + secureFlag(req);
         return r;
     }
 
@@ -188,7 +252,7 @@ private:
         std::lock_guard<std::mutex> lock(db_.mutex);
         Query(db_, "DELETE FROM sessions WHERE token_hash = ?").bind(sha256Hex(req.cookie("zd_session"))).step();
         Response r = json(200, "{\"user\":null}");
-        r.setCookie = "zd_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
+        r.setCookie = "zd_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" + secureFlag(req);
         return r;
     }
 
@@ -294,17 +358,31 @@ private:
 };
 
 fs::path programFolder() {
+#ifdef _WIN32
     std::vector<wchar_t> buf(32768);
     const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
     return fs::path(std::wstring(buf.data(), n)).parent_path();
+#else
+    return fs::read_symlink("/proc/self/exe").parent_path();
+#endif
 }
 
 }  // namespace
 
 // Запуск: zeroday.exe [порт] [--no-open]
 int main(int argc, char** argv) {
-    SetConsoleOutputCP(CP_UTF8);
     int port = 8080;
+    bool publicAccess = false;
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#else
+    // Хостинг просит завершиться сигналом SIGTERM и сообщает порт через переменную PORT.
+    std::signal(SIGTERM, [](int) { _exit(0); });
+    if (const char* env = std::getenv("PORT")) {
+        if (parseNumber(env, 65535) > 0) port = parseNumber(env, 65535);
+        publicAccess = true;
+    }
+#endif
     bool openBrowser = true;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -317,11 +395,15 @@ int main(int argc, char** argv) {
         fs::create_directories(root / "data");
         Database db((root / "data" / "zeroday.db").u8string());
         App app(root, db);
-        runServer(port, [&app](const Request& r) { return app.handle(r); }, [&] {
+        runServer(port, publicAccess, [&app](const Request& r) { return app.handle(r); }, [&] {
+            std::cout << "ZeroDay работает: http://localhost:" << port << std::endl;
+#ifdef _WIN32
+            std::cout << "Чтобы закрыть сайт, закрой это окно или запусти stop.bat" << std::endl;
             const std::wstring url = L"http://localhost:" + std::to_wstring(port);
-            std::cout << "ZeroDay работает: http://localhost:" << port << "\n"
-                      << "Чтобы закрыть сайт, закрой это окно или запусти stop.bat" << std::endl;
             if (openBrowser) ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+            (void)openBrowser;
+#endif
         });
     } catch (const std::exception& e) {
         std::cerr << "Не удалось запустить сайт: " << e.what() << std::endl;

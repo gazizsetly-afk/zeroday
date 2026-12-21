@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: zeroday
+    runtime: docker
+    plan: free
+    healthCheckPath: /

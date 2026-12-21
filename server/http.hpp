@@ -1,4 +1,4 @@
-// Простой HTTP-сервер на Winsock: один поток на соединение.
+// Простой HTTP-сервер на сокетах: один поток на соединение.
 #pragma once
 #include <functional>
 #include <map>
@@ -23,5 +23,6 @@ struct Response {
 
 using Handler = std::function<Response(const Request&)>;
 
-// Слушает только 127.0.0.1. onReady вызывается, когда порт открыт.
-void runServer(int port, const Handler& handler, const std::function<void()>& onReady);
+// publicAccess = false: сайт доступен только с этого компьютера (127.0.0.1).
+// onReady вызывается, когда порт открыт.
+void runServer(int port, bool publicAccess, const Handler& handler, const std::function<void()>& onReady);

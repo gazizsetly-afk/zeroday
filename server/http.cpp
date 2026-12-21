@@ -1,7 +1,18 @@
 #include "http.hpp"
 
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+using SOCKET = int;
+constexpr int INVALID_SOCKET = -1;
+constexpr int SD_SEND = SHUT_WR;
+static int closesocket(int s) { return close(s); }
+#endif
 
 #include <atomic>
 #include <cctype>
@@ -11,6 +22,11 @@
 
 namespace {
 
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;  // обрыв связи не должен завершать программу
+#else
+constexpr int kSendFlags = 0;
+#endif
 constexpr size_t kMaxHeader = 16 * 1024;
 constexpr size_t kMaxBody = 8 * 1024;
 constexpr int kMaxConnections = 64;
@@ -126,14 +142,18 @@ int readRequest(SOCKET s, Request& req) {
 void sendAll(SOCKET s, const std::string& data) {
     size_t sent = 0;
     while (sent < data.size()) {
-        int n = send(s, data.data() + sent, static_cast<int>(data.size() - sent), 0);
+        int n = send(s, data.data() + sent, static_cast<int>(data.size() - sent), kSendFlags);
         if (n <= 0) return;
-        sent += n;
+        sent += static_cast<size_t>(n);
     }
 }
 
 void serve(SOCKET s, const Handler& handler) {
+#ifdef _WIN32
     DWORD timeout = 10000;
+#else
+    timeval timeout{10, 0};
+#endif
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
 
@@ -189,16 +209,22 @@ std::string Request::field(const std::string& name) const {
     return it == form.end() ? "" : it->second;
 }
 
-void runServer(int port, const Handler& handler, const std::function<void()>& onReady) {
+void runServer(int port, bool publicAccess, const Handler& handler, const std::function<void()>& onReady) {
+#ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) throw std::runtime_error("Не удалось запустить сеть");
+#endif
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    BOOL exclusive = TRUE;
-    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof exclusive);
+    int on = 1;
+#ifdef _WIN32
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&on), sizeof on);
+#else
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+#endif
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<u_short>(port));
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<unsigned short>(port));
+    addr.sin_addr.s_addr = htonl(publicAccess ? INADDR_ANY : INADDR_LOOPBACK);
     if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || listen(listener, SOMAXCONN) != 0)
         throw std::runtime_error("Порт " + std::to_string(port) + " занят. Возможно, сайт уже запущен");
     onReady();
